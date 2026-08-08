@@ -359,9 +359,9 @@ final class MapperViewModel: ObservableObject {
       .left: .consumer(usage: 0x00B6),
       .center: .keyboard(modifiers: 0x0F, keycode: 0x68),
       .right: .consumer(usage: 0x00B5),
-      .jogCCW: .keyboard(modifiers: 0x0F, keycode: 0x69),
+      .jogCCW: .keyboard(modifiers: 0x0F, keycode: 0x6B),
       .jogPress: .consumer(usage: 0x00CD),
-      .jogCW: .keyboard(modifiers: 0x0F, keycode: 0x6A),
+      .jogCW: .keyboard(modifiers: 0x0F, keycode: 0x6C),
     ]
     guard configuration.records.count == 18 else { return false }
     return configuration.records.allSatisfy { rawReport in
