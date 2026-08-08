@@ -357,10 +357,10 @@ final class MapperViewModel: ObservableObject {
   ) -> Bool {
     let expected: [MiniKeyboardControlPosition: MiniKeyboardAction] = [
       .left: .consumer(usage: 0x00B6),
-      .center: .keyboard(modifiers: 0x0F, keycode: 0x68),
+      .center: .consumer(usage: 0x00CD),
       .right: .consumer(usage: 0x00B5),
       .jogCCW: .keyboard(modifiers: 0x0F, keycode: 0x6B),
-      .jogPress: .consumer(usage: 0x00CD),
+      .jogPress: .keyboard(modifiers: 0x0F, keycode: 0x68),
       .jogCW: .keyboard(modifiers: 0x0F, keycode: 0x6C),
     ]
     guard configuration.records.count == 18 else { return false }
