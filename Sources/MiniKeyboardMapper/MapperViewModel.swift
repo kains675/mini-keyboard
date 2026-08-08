@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import MiniKeyboardKit
@@ -17,6 +18,11 @@ final class MapperViewModel: ObservableObject {
   private let transport: MiniKeyboardConfigurationTransport
   private var entries: [MappingAddress: Entry] = [:]
   private var pendingVerification: [MappingAddress: MiniKeyboardMappingRecord]?
+  private var loadedConfiguration: MiniKeyboardRawConfiguration?
+  private var loadedConfigurationEpoch: UInt64?
+  private var loadedSerialNumber: String?
+  private var loadedTemporaryControlProfile = false
+  private var connectionEpoch: UInt64 = 0
 
   init(
     transport: MiniKeyboardConfigurationTransport = MiniKeyboardConfigurationTransport(
@@ -27,6 +33,7 @@ final class MapperViewModel: ObservableObject {
     transport.onConnectionChanged = { [weak self] connected, message in
       Task { @MainActor in
         guard let self else { return }
+        self.connectionEpoch &+= 1
         self.isConnected = connected
         self.connectionTitle = message
 
@@ -40,6 +47,9 @@ final class MapperViewModel: ObservableObject {
           self.deviceDetail = nil
           self.entries.removeAll()
           self.pendingVerification = nil
+          self.clearLoadedConfiguration()
+          self.loadedSerialNumber = nil
+          self.loadedTemporaryControlProfile = false
           self.statusMessage = "USB 장치 514C:8851을 연결하면 자동으로 인식합니다."
           self.statusIsError = false
           self.lastBackupURL = nil
@@ -70,6 +80,7 @@ final class MapperViewModel: ObservableObject {
 
   var canSave: Bool {
     isConnected && hasLoadedMappings && hasUnsavedChanges && !isBusy
+      && loadedConfiguration != nil && loadedConfigurationEpoch == connectionEpoch
   }
 
   func mapping(for control: ControlChoice) -> EditableMapping {
@@ -122,6 +133,7 @@ final class MapperViewModel: ObservableObject {
 
   func reload() {
     guard isConnected, !isBusy else { return }
+    let expectedConnectionEpoch = connectionEpoch
     isBusy = true
     statusIsError = false
     statusMessage = "3개 레이어의 현재 매핑을 읽는 중…"
@@ -129,6 +141,7 @@ final class MapperViewModel: ObservableObject {
     transport.readConfiguration { [weak self] result in
       Task { @MainActor in
         guard let self else { return }
+        guard self.connectionEpoch == expectedConnectionEpoch else { return }
         self.isBusy = false
         switch result {
         case .success(let configuration):
@@ -143,6 +156,29 @@ final class MapperViewModel: ObservableObject {
 
   func save() {
     guard canSave else { return }
+    guard
+      NSRunningApplication.runningApplications(
+        withBundleIdentifier: "com.local.macaroncontrol"
+      ).isEmpty
+    else {
+      setError("Macaron Control을 정상 종료해 독립 키맵 복원을 마친 뒤 저장해 주세요.")
+      return
+    }
+    guard
+      !loadedTemporaryControlProfile,
+      !TemporaryControlProfileGuard.isActive(serialNumber: loadedSerialNumber)
+    else {
+      setError(
+        "임시 제어 프로필이 활성 상태입니다. 컨트롤 앱에서 장치의 독립 키맵 복원이 끝난 뒤 다시 읽고 저장해 주세요."
+      )
+      return
+    }
+    guard let expectedConfiguration = loadedConfiguration,
+      loadedConfigurationEpoch == connectionEpoch
+    else {
+      setError("현재 연결에서 읽은 전체 설정이 없습니다. 다시 읽은 다음 저장해 주세요.")
+      return
+    }
 
     let changedRecords = entries.values
       .filter(\.isModified)
@@ -171,9 +207,14 @@ final class MapperViewModel: ObservableObject {
     statusMessage = "기존 설정을 백업한 뒤 \(changedRecords.count)개 매핑을 저장하는 중…"
 
     let reports = changedRecords.map(MiniKeyboardProtocol.writeReport(for:))
-    transport.write(records: reports) { [weak self] result in
+    let expectedConnectionEpoch = connectionEpoch
+    transport.write(
+      records: reports,
+      expectedConfiguration: expectedConfiguration
+    ) { [weak self] result in
       Task { @MainActor in
         guard let self else { return }
+        guard self.connectionEpoch == expectedConnectionEpoch else { return }
         self.isBusy = false
 
         switch result {
@@ -194,6 +235,7 @@ final class MapperViewModel: ObservableObject {
         "지원하는 3버튼·1조그 모델이 아닙니다 (버튼 \(configuration.identity.keyCount), 조그 \(configuration.identity.knobCount))."
       )
       hasLoadedMappings = false
+      clearLoadedConfiguration()
       return
     }
 
@@ -240,10 +282,15 @@ final class MapperViewModel: ObservableObject {
     guard missingCount == 0 else {
       setError("장치 응답에서 \(missingCount)개 매핑을 찾지 못했습니다. 다시 읽어 주세요.")
       hasLoadedMappings = false
+      clearLoadedConfiguration()
       return
     }
 
     entries = nextEntries
+    loadedConfiguration = configuration
+    loadedConfigurationEpoch = connectionEpoch
+    loadedSerialNumber = configuration.serialNumber
+    loadedTemporaryControlProfile = Self.isTemporaryControlProfile(configuration)
     hasLoadedMappings = true
     deviceDetail = [
       "514C:8851",
@@ -300,6 +347,30 @@ final class MapperViewModel: ObservableObject {
     statusIsError = true
   }
 
+  private func clearLoadedConfiguration() {
+    loadedConfiguration = nil
+    loadedConfigurationEpoch = nil
+  }
+
+  private static func isTemporaryControlProfile(
+    _ configuration: MiniKeyboardRawConfiguration
+  ) -> Bool {
+    let expected: [MiniKeyboardControlPosition: MiniKeyboardAction] = [
+      .left: .consumer(usage: 0x00B6),
+      .center: .keyboard(modifiers: 0x0F, keycode: 0x68),
+      .right: .consumer(usage: 0x00B5),
+      .jogCCW: .keyboard(modifiers: 0x0F, keycode: 0x69),
+      .jogPress: .consumer(usage: 0x00CD),
+      .jogCW: .keyboard(modifiers: 0x0F, keycode: 0x6A),
+    ]
+    guard configuration.records.count == 18 else { return false }
+    return configuration.records.allSatisfy { rawReport in
+      guard let record = try? MiniKeyboardProtocol.decodeMappingRecord(rawReport) else {
+        return false
+      }
+      return record.action == expected[record.control]
+    }
+  }
 
   private struct Entry {
     let originalRawReport: [UInt8]
@@ -314,6 +385,20 @@ final class MapperViewModel: ObservableObject {
       case (.some(let original), .some(let current)): original != current
       }
     }
+  }
+}
+
+private enum TemporaryControlProfileGuard {
+  private static let preferencesDomain = "com.local.macaroncontrol"
+  private static let serialsKey = "MacaronControl.MiniKeyboardTemporaryProfileSerials"
+  private static let anonymousSerialToken = "<anonymous-mini-keyboard>"
+
+  static func isActive(serialNumber: String?) -> Bool {
+    guard let defaults = UserDefaults(suiteName: preferencesDomain) else { return false }
+    defaults.synchronize()
+    let serial = serialNumber?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let token = serial.flatMap { $0.isEmpty ? nil : $0 } ?? anonymousSerialToken
+    return Set(defaults.stringArray(forKey: serialsKey) ?? []).contains(token)
   }
 }
 

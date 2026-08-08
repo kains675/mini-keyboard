@@ -1,4 +1,5 @@
 import CoreFoundation
+import Darwin
 import Foundation
 import IOKit.hid
 
@@ -15,6 +16,8 @@ public enum MiniKeyboardConfigurationTransportError: LocalizedError, Equatable, 
   case invalidRecord(index: Int)
   case responseTimedOut(layer: UInt8?, expected: Int, received: Int)
   case backupWriteFailed(message: String)
+  case transactionLockFailed(message: String)
+  case configurationChanged
 
   public var errorDescription: String? {
     switch self {
@@ -46,6 +49,10 @@ public enum MiniKeyboardConfigurationTransportError: LocalizedError, Equatable, 
       }
     case .backupWriteFailed(let message):
       "설정을 쓰기 전 백업을 저장하지 못했습니다: \(message)"
+    case .transactionLockFailed(let message):
+      "다른 앱과 미니 키보드 설정 작업을 조율할 수 없습니다: \(message)"
+    case .configurationChanged:
+      "미니 키보드 설정이 마지막으로 읽은 뒤 변경되었습니다. 다시 읽은 다음 저장해 주세요."
     }
   }
 
@@ -108,6 +115,82 @@ public struct MiniKeyboardRawConfiguration: Codable, Equatable, Sendable {
 
   public var records: [[UInt8]] {
     layers.flatMap(\.records)
+  }
+}
+
+/// Canonical representation used for compare-and-swap writes.
+///
+/// A device read may return layers and controls in any order, and mapping
+/// reports use 0xFA while callers may retain an equivalent 0xFE write form.
+/// Everything else in each raw mapping payload remains significant so unknown
+/// firmware fields are protected from stale writes too.
+struct MiniKeyboardConfigurationFingerprint: Equatable, Sendable {
+  struct Mapping: Equatable, Sendable {
+    let layer: UInt8
+    let control: UInt8
+    let payload: [UInt8]
+  }
+
+  let serialNumber: String?
+  let keyCount: UInt8
+  let knobCount: UInt8
+  let mappings: [Mapping]
+
+  init?(configuration: MiniKeyboardRawConfiguration) {
+    let rawRecords = configuration.records
+    guard rawRecords.count == 18 else { return nil }
+
+    let expectedAddresses = Set(
+      MiniKeyboardLayer.allCases.flatMap { layer in
+        MiniKeyboardControlPosition.allCases.map { control in
+          UInt16(layer.rawValue) << 8 | UInt16(control.rawValue)
+        }
+      }
+    )
+    var seenAddresses = Set<UInt16>()
+    var canonicalMappings: [Mapping] = []
+    canonicalMappings.reserveCapacity(rawRecords.count)
+
+    for rawRecord in rawRecords {
+      guard rawRecord.count == MiniKeyboardProtocol.reportLength,
+        rawRecord[0] == MiniKeyboardProtocol.reportID,
+        rawRecord[1] == 0xFA || rawRecord[1] == 0xFE,
+        MiniKeyboardControlPosition(rawValue: rawRecord[2]) != nil,
+        MiniKeyboardLayer(rawValue: rawRecord[3]) != nil
+      else {
+        return nil
+      }
+
+      let address = UInt16(rawRecord[3]) << 8 | UInt16(rawRecord[2])
+      guard seenAddresses.insert(address).inserted else { return nil }
+
+      var payload = rawRecord
+      payload[1] = 0xFA
+      canonicalMappings.append(
+        Mapping(layer: rawRecord[3], control: rawRecord[2], payload: payload))
+    }
+
+    guard seenAddresses == expectedAddresses else { return nil }
+    canonicalMappings.sort {
+      ($0.layer, $0.control) < ($1.layer, $1.control)
+    }
+
+    serialNumber = configuration.serialNumber
+    keyCount = configuration.identity.keyCount
+    knobCount = configuration.identity.knobCount
+    mappings = canonicalMappings
+  }
+
+  static func matches(
+    expected: MiniKeyboardRawConfiguration,
+    actual: MiniKeyboardRawConfiguration
+  ) -> Bool {
+    guard let expectedFingerprint = Self(configuration: expected),
+      let actualFingerprint = Self(configuration: actual)
+    else {
+      return false
+    }
+    return expectedFingerprint == actualFingerprint
   }
 }
 
@@ -207,6 +290,7 @@ public final class MiniKeyboardConfigurationTransport {
   /// been sent successfully.
   public func write(
     records: [[UInt8]],
+    expectedConfiguration: MiniKeyboardRawConfiguration? = nil,
     completion: @escaping (Result<Void, MiniKeyboardConfigurationTransportError>) -> Void
   ) {
     if let validationError = validateWriteRecords(records) {
@@ -226,66 +310,74 @@ public final class MiniKeyboardConfigurationTransport {
 
     operationQueue.async { [weak self] in
       guard let self else { return }
+      let result: Result<Void, MiniKeyboardConfigurationTransportError> =
+        self.withConfigurationTransactionLock {
+          // Refuse to alter the device unless its complete current configuration
+          // has first been captured and persisted successfully. The transaction
+          // lock stays held through this read, backup, and every commit report.
+          let backupRead = self.performConfigurationRead(generation: generation)
+          let backup: MiniKeyboardRawConfiguration
+          switch backupRead {
+          case .success(let configuration):
+            backup = configuration
+          case .failure(let error):
+            return .failure(error)
+          }
 
-      // Refuse to alter the device unless its complete current configuration
-      // has first been captured and persisted successfully.
-      let backupRead = self.performConfigurationRead(generation: generation)
-      let backup: MiniKeyboardRawConfiguration
-      switch backupRead {
-      case .success(let configuration):
-        backup = configuration
-      case .failure(let error):
-        self.finishWrite(.failure(error), completion: completion)
-        return
-      }
+          if let expectedConfiguration,
+            !MiniKeyboardConfigurationFingerprint.matches(
+              expected: expectedConfiguration,
+              actual: backup
+            )
+          {
+            return .failure(.configurationChanged)
+          }
 
-      self.emitStatus(.savingBackup)
-      let backupURL: URL
-      do {
-        backupURL = try self.persistBackup(backup)
-      } catch {
-        self.finishWrite(
-          .failure(.backupWriteFailed(message: error.localizedDescription)),
-          completion: completion
-        )
-        return
-      }
+          self.emitStatus(.savingBackup)
+          let backupURL: URL
+          do {
+            backupURL = try self.persistBackup(backup)
+          } catch {
+            return .failure(.backupWriteFailed(message: error.localizedDescription))
+          }
 
-      self.stateLock.withMiniKeyboardLock {
-        self.storedBackupURL = backupURL
-      }
-      self.deliverOnMain { [weak self] in
-        self?.onBackupCreated?(backupURL, backup)
-      }
+          self.stateLock.withMiniKeyboardLock {
+            self.storedBackupURL = backupURL
+          }
+          self.deliverOnMain { [weak self] in
+            self?.onBackupCreated?(backupURL, backup)
+          }
 
-      let finishReports = MiniKeyboardProtocol.finishWriteReports()
-      // The tested firmware binds one mapping at a time. Each 0xFE record has
-      // its own AA/commit/AA finish sequence; batching several records under a
-      // single commit is not equivalent on this controller.
-      let reports = records.flatMap { [$0] + finishReports }
+          let finishReports = MiniKeyboardProtocol.finishWriteReports()
+          // The tested firmware binds one mapping at a time. Each 0xFE record has
+          // its own AA/commit/AA finish sequence; batching several records under a
+          // single commit is not equivalent on this controller.
+          let reports = records.flatMap { [$0] + finishReports }
 
-      for (index, report) in reports.enumerated() {
-        self.emitStatus(.writing(current: index + 1, total: reports.count))
-        let result = self.setReport(report, generation: generation)
-        guard result == kIOReturnSuccess else {
-          let error: MiniKeyboardConfigurationTransportError =
-            result == kIOReturnNotOpen ? .disconnected : .writeFailed(code: result)
-          self.finishWrite(.failure(error), completion: completion)
-          return
+          for (index, report) in reports.enumerated() {
+            self.emitStatus(.writing(current: index + 1, total: reports.count))
+            let reportResult = self.setReport(report, generation: generation)
+            guard reportResult == kIOReturnSuccess else {
+              let error: MiniKeyboardConfigurationTransportError =
+                reportResult == kIOReturnNotOpen
+                ? .disconnected : .writeFailed(code: reportResult)
+              return .failure(error)
+            }
+
+            // Preserve firmware command ordering without blocking the main run loop.
+            if index + 1 < reports.count {
+              Thread.sleep(forTimeInterval: 0.008)
+            }
+          }
+
+          self.stateLock.withMiniKeyboardLock {
+            // The saved value describes the required pre-write backup, not the
+            // device after programming. A subsequent read repopulates it.
+            self.storedConfiguration = nil
+          }
+          return .success(())
         }
-
-        // Preserve firmware command ordering without blocking the main run loop.
-        if index + 1 < reports.count {
-          Thread.sleep(forTimeInterval: 0.008)
-        }
-      }
-
-      self.stateLock.withMiniKeyboardLock {
-        // The saved value describes the required pre-write backup, not the
-        // device after programming. A subsequent read repopulates it.
-        self.storedConfiguration = nil
-      }
-      self.finishWrite(.success(()), completion: completion)
+      self.finishWrite(result, completion: completion)
     }
   }
 
@@ -451,7 +543,9 @@ public final class MiniKeyboardConfigurationTransport {
   ) {
     operationQueue.async { [weak self] in
       guard let self else { return }
-      let result = self.performConfigurationRead(generation: generation)
+      let result = self.withConfigurationTransactionLock {
+        self.performConfigurationRead(generation: generation)
+      }
       if case .success(let configuration) = result {
         self.stateLock.withMiniKeyboardLock {
           self.storedConfiguration = configuration
@@ -708,6 +802,67 @@ public final class MiniKeyboardConfigurationTransport {
     stateLock.withMiniKeyboardLock {
       currentDevice == nil ? nil : deviceGeneration
     }
+  }
+
+  /// Serializes complete configuration transactions across Macaron Control and
+  /// Mini Keyboard Mapper processes. `flock` is tied to this descriptor, so the
+  /// kernel releases it automatically if the process exits or crashes.
+  private func withConfigurationTransactionLock<T>(
+    _ body: () -> Result<T, MiniKeyboardConfigurationTransportError>
+  ) -> Result<T, MiniKeyboardConfigurationTransportError> {
+    let lockURL: URL
+    do {
+      lockURL = try Self.configurationTransactionLockURL()
+    } catch {
+      return .failure(.transactionLockFailed(message: error.localizedDescription))
+    }
+
+    let descriptor = lockURL.withUnsafeFileSystemRepresentation { path in
+      guard let path else { return Int32(-1) }
+      return Darwin.open(
+        path,
+        O_CREAT | O_RDWR | O_CLOEXEC,
+        mode_t(S_IRUSR | S_IWUSR)
+      )
+    }
+    guard descriptor >= 0 else {
+      return .failure(.transactionLockFailed(message: Self.currentPOSIXErrorDescription()))
+    }
+    defer { Darwin.close(descriptor) }
+
+    while flock(descriptor, LOCK_EX) != 0 {
+      guard errno == EINTR else {
+        return .failure(.transactionLockFailed(message: Self.currentPOSIXErrorDescription()))
+      }
+    }
+    defer { _ = flock(descriptor, LOCK_UN) }
+
+    return body()
+  }
+
+  private static func configurationTransactionLockURL() throws -> URL {
+    let fileManager = FileManager.default
+    guard
+      let applicationSupport = fileManager.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+      ).first
+    else {
+      throw CocoaError(.fileNoSuchFile)
+    }
+    let directory = applicationSupport.appendingPathComponent(
+      "MiniKeyboard", isDirectory: true)
+    try fileManager.createDirectory(
+      at: directory,
+      withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700]
+    )
+    return directory.appendingPathComponent(
+      "ConfigurationTransaction.lock", isDirectory: false)
+  }
+
+  private static func currentPOSIXErrorDescription() -> String {
+    let code = errno
+    return "\(String(cString: strerror(code))) (errno \(code))"
   }
 
   private func persistBackup(_ configuration: MiniKeyboardRawConfiguration) throws -> URL {
